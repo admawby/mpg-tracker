@@ -49,7 +49,22 @@
     saveSettings: (obj) => api("PUT", "api/settings", obj),
     importFile: (file) => api("POST", "api/import", file),
     exportBlob: () => api("GET", "api/export.xlsx"),
-    scan: (blob, mode = "") => api("POST", `api/scan${mode ? "?mode=" + mode : ""}`, blob),
+    // Start a background scan, then poll: a cold model can take longer than iOS waits on one request.
+    async scan(blob, mode = "", onWait) {
+      const { job } = await api("POST", `api/scan?async=1${mode ? "&mode=" + mode : ""}`, blob);
+      const start = Date.now();
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 1500));
+        let st;
+        try { st = await api("GET", `api/scan/${job}`); }
+        catch (e) { if (e.http) throw e; if (Date.now() - start > 300000) throw e; continue; } // brief network blip: keep polling
+        if (st.status === "done") return st.result;
+        if (st.status === "error") throw new Error(st.error || "Scan failed");
+        if (Date.now() - start > 300000) throw new Error("Scan took too long");
+        onWait && onWait(Date.now() - start);
+      }
+    },
+    warm: () => api("POST", "api/scan/warm").catch(() => {}),
   };
 
   // ---------------------------------------------------------------- IndexedDB

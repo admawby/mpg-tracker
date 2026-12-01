@@ -482,7 +482,7 @@
   });
 
   // ------------------------------------------------------------ photo scan
-  function shrink(file, max = 1600) {
+  function shrink(file, max = 2048) {
     return new Promise((resolve, reject) => {
       const img = new Image(), url = URL.createObjectURL(file);
       img.onload = () => {
@@ -491,12 +491,18 @@
         c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
         c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
         URL.revokeObjectURL(url);
-        c.toBlob((b) => (b ? resolve(b) : reject(new Error("Could not read photo"))), "image/jpeg", 0.86);
+        c.toBlob((b) => (b ? resolve(b) : reject(new Error("Could not read photo"))), "image/jpeg", 0.9);
       };
       img.onerror = () => { URL.revokeObjectURL(url); reject(new Error("Could not read photo")); };
       img.src = url;
     });
   }
+  // Tapping Scan starts loading the vision model while the photo is being taken.
+  let lastWarm = 0;
+  const warm = () => { if (S.warm && Date.now() - lastWarm > 60000) { lastWarm = Date.now(); S.warm(); } };
+  $("#scan-file").addEventListener("click", warm);
+  $("#svc-scan-file").addEventListener("click", warm);
+
   function markPhoto(name) {
     const el = F(name);
     st.user[name] = true;
@@ -518,9 +524,11 @@
     thumb.src = URL.createObjectURL(file); thumb.hidden = false; thumb.alt = "Scanned photo";
     scan.classList.add("busy");
     $("#scan-title").textContent = "Reading photo…";
-    $("#scan-sub").textContent = "First scan can take ~40 s";
+    $("#scan-sub").textContent = "Usually 15 s";
     try {
-      const r = await S.scan(await shrink(file).catch(() => file));
+      const r = await S.scan(await shrink(file).catch(() => file), "", (ms) => {
+        if (ms > 20000) $("#scan-sub").textContent = "Model is waking up, almost there…";
+      });
       const got = [];
       const put = (name, v, label) => { if (v == null) return; F(name).value = v; markPhoto(name); got.push(label); };
       put("odometer", r.odometer != null ? r.odometer.toFixed(1) : null, "odometer");
@@ -1022,9 +1030,11 @@
     thumb.src = URL.createObjectURL(file); thumb.hidden = false; thumb.alt = "Scanned receipt";
     box.classList.add("busy");
     $("#svc-scan-title").textContent = "Reading receipt…";
-    $("#svc-scan-sub").textContent = "First scan can take ~40 s";
+    $("#svc-scan-sub").textContent = "Usually 15 s";
     try {
-      const r = await S.scan(await shrink(file).catch(() => file), "service");
+      const r = await S.scan(await shrink(file).catch(() => file), "service", (ms) => {
+        if (ms > 20000) $("#svc-scan-sub").textContent = "Model is waking up, almost there…";
+      });
       const got = [];
       if (r.date) { G("date").value = r.date; got.push("date"); svcOdoHint(); }
       if (r.odometer != null) { G("odometer").value = r.odometer; got.push("mileage"); }

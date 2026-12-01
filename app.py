@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -337,16 +338,18 @@ def backup_async(reason):
 
 # ---------------------------------------------------------------- photo scan
 SCAN_PROMPT = """This photo is either a vehicle instrument cluster (trip computer), a gas pump display, or a fuel receipt.
-Read only values that are clearly visible, exactly as displayed:
+Read only values that are clearly visible, exactly as displayed. Ignore ads, promotions and
+signs around the pump (e.g. "Save 30¢/gallon"); read only the pump's own sale display or the receipt.
 - kind: "dash", "pump", or "receipt"
 - trip_mpg: the MPG (average) number in the Trip panel
 - trip_time: the Time value in the Trip panel, exactly as shown (h:mm:ss or h:mm)
 - trip_miles: the "mi" value in the Trip panel
 - odometer: the odometer reading (number before "mi" at the bottom, not the trip miles)
 - miles_to_empty: the number labelled "mi to E"
-- gallons: gallons pumped (pump or receipt)
-- price_per_gal: price per gallon (pump or receipt)
-- total_cost: total sale amount in dollars (pump or receipt)
+- gallons: gallons pumped (pump or receipt). Pumps show gallons with 3 digits after the decimal
+  point, and seven-segment digits can have small gaps between them: read every digit (e.g. 24.217, not 24.27).
+- price_per_gal: price per gallon only if the pump display or receipt labels it, else null
+- total_cost: total sale amount in dollars (the "This Sale" / "Sale" / "$" line, or the receipt total)
 - octane: fuel grade octane if shown (87, 89, 93...)
 Use null for anything not present or not readable. Reply with JSON only."""
 
@@ -424,11 +427,59 @@ def scan_photo(jpeg):
             out["drive_minutes"] = round(parts[0] * 60 + parts[1] + parts[2] / 60)
         elif len(parts) == 2:
             out["drive_minutes"] = parts[0] * 60 + parts[1]
+    # Many pumps show only $ and gallons: derive the price, and distrust a printed
+    # price that doesn't match total / gallons (often an ad, not the pump).
+    g, tot, ppg = out.get("gallons"), out.get("total_cost"), out.get("price_per_gal")
+    if g and tot:
+        derived = round(tot / g, 3)
+        if 1 <= derived <= 15 and (ppg is None or abs(ppg * g - tot) > 0.05 * tot):
+            out["price_per_gal"] = derived
     o = _f(raw.get("octane"))
     if o in (85, 86, 87, 88, 89, 90, 91, 92, 93, 94):
         out["octane"] = int(o)
     out["raw"] = raw
     return out
+
+
+# Scans run in the background and the phone polls for the result: a cold model
+# load can take over a minute, longer than iOS keeps a request open.
+_jobs, _jobs_lock = {}, threading.Lock()
+
+
+def start_scan(blob, mode):
+    import secrets
+    job = secrets.token_hex(8)
+    with _jobs_lock:
+        cutoff = time.time() - 600
+        for k in [k for k, v in _jobs.items() if v["t"] < cutoff]:
+            del _jobs[k]
+        _jobs[job] = {"status": "running", "t": time.time()}
+
+    def run():
+        try:
+            res = scan_service(blob) if mode == "service" else scan_photo(blob)
+            upd = {"status": "done", "result": res}
+        except Exception as exc:  # model down, bad JSON...
+            upd = {"status": "error", "error": f"vision model unavailable: {exc}"}
+        with _jobs_lock:
+            _jobs[job].update(upd)
+    threading.Thread(target=run, daemon=True).start()
+    return job
+
+
+def warm_model():
+    """Load the vision model ahead of the photo (tapping Scan calls this)."""
+    import urllib.request
+
+    def run():
+        try:
+            body = {"model": VISION_MODEL, "keep_alive": "5m", "prompt": ""}
+            urllib.request.urlopen(urllib.request.Request(
+                f"{OLLAMA_URL}/api/generate", json.dumps(body).encode(),
+                {"Content-Type": "application/json"}), timeout=240).read()
+        except Exception as exc:
+            print(f"warm-up failed: {exc}", file=sys.stderr, flush=True)
+    threading.Thread(target=run, daemon=True).start()
 
 
 # ---------------------------------------------------------------- HTTP
@@ -510,6 +561,12 @@ class Handler(BaseHTTPRequestHandler):
             cfg = {"mode": "server", "vehicle": VEHICLE, "scan": bool(OLLAMA_URL)}
             return self._send(200, f"window.MPG_CONFIG = {json.dumps(cfg)};\n",
                               "text/javascript; charset=utf-8", {"Cache-Control": "no-cache"})
+        m = re.fullmatch(r"/api/scan/([0-9a-f]{16})", path)
+        if m:
+            with _jobs_lock:
+                job = dict(_jobs.get(m.group(1)) or {"status": "error", "error": "scan expired"})
+            job.pop("t", None)
+            return self._send(200, job)
         if path == "/api/health":
             return self._send(200, {"ok": True})
         return self._static(path)
@@ -542,13 +599,21 @@ class Handler(BaseHTTPRequestHandler):
                 what = "fill-up" if table == "fillups" else f"service ({row.get('category')})"
                 backup_async(f"new {what} {row['date']}")
                 return self._send(201, row)
+            if path == "/api/scan/warm":
+                if not OLLAMA_URL:
+                    return self._send(404, {"error": "photo scan not configured"})
+                warm_model()
+                return self._send(202, {"warming": True})
             if path == "/api/scan":
                 if not OLLAMA_URL:
                     return self._send(404, {"error": "photo scan not configured"})
                 blob = self._body(limit=15 * 1024 * 1024)
                 if not blob:
                     return self._send(400, {"error": "no image"})
-                mode = parse_qs(urlparse(self.path).query).get("mode", [""])[0]
+                q = parse_qs(urlparse(self.path).query)
+                mode = q.get("mode", [""])[0]
+                if q.get("async", [""])[0] == "1":
+                    return self._send(202, {"job": start_scan(blob, mode)})
                 try:
                     return self._send(200, scan_service(blob) if mode == "service" else scan_photo(blob))
                 except OSError as exc:
